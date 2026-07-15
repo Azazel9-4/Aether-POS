@@ -1,0 +1,241 @@
+import 'package:flutter_bloc/flutter_bloc.dart';
+import 'package:isar/isar.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:flutter/foundation.dart';
+
+import '../../models/product.dart';
+import '../../models/form_field.dart';
+import '../../models/shop_config.dart';
+import 'inventory_event.dart';
+import 'inventory_state.dart';
+import 'package:uuid/uuid.dart';
+
+const _uuid = Uuid(); // ← ADD THIS HERE, before the class
+
+
+class InventoryBloc extends Bloc<InventoryEvent, InventoryState> {
+  final Isar _isar;
+  final String tenantId;
+
+  InventoryBloc(this._isar, {required this.tenantId}) : super(const InventoryInitial()) {
+    on<LoadInventory>(_onLoad);
+    on<AddProduct>(_onAdd);
+    on<UpdateProduct>(_onUpdate);
+    on<DeleteProduct>(_onDelete);
+    on<UpdateCustomFields>(_onUpdateCustomFields);
+  }
+
+// NEW
+  Future<ShopConfig> _getConfig() async {
+    final allConfigs = await _isar.shopConfigs
+        .filter()
+        .tenantIdEqualTo(tenantId)
+        .findAll();
+    return allConfigs.isNotEmpty ? allConfigs.last : (ShopConfig()..tenantId = tenantId);
+  }
+
+  Future<void> _saveConfig(ShopConfig cfg) async {
+    await _isar.writeTxn(() async {
+      await _isar.shopConfigs.put(cfg);
+    });
+  }
+
+  FormFields _fromStored(StoredFormField s) => FormFields(
+        id: s.id,
+        label: s.label,
+        type: FieldType.values[s.typeIndex.clamp(0, FieldType.values.length - 1)],
+        isHalf: s.isHalf,
+        options: List.from(s.options),
+      );
+
+  StoredFormField _toStored(FormFields f) => StoredFormField()
+    ..id = f.id
+    ..label = f.label
+    ..typeIndex = f.type.index
+    ..isHalf = f.isHalf
+    ..options = List.from(f.options);
+
+// NEW
+Future<void> _onLoad(LoadInventory e, Emitter<InventoryState> emit) async {
+  // 1. Pull products from Supabase → seed into Isar
+  try {
+    final rows = await Supabase.instance.client
+        .from('tenant_products')
+        .select()
+        .eq('tenant_id', tenantId);
+
+    await _isar.writeTxn(() async {
+      for (final row in rows) {
+        final uid = row['uid']?.toString() ?? '';
+        final exists = await _isar.products
+            .filter().cloudIdEqualTo(uid).findFirst();
+        if (exists == null) {
+          final product = Product()
+            ..tenantId = tenantId
+            ..cloudId = uid
+            ..name = row['name'] ?? ''
+            ..category = row['category'] ?? 'General'
+            ..price = (row['price'] as num).toDouble()
+            ..stock = (row['stock'] as num?)?.toInt() ?? 0
+            ..customAttributes = ((row['custom_attributes'] ?? []) as List)
+                .map((a) => ProductAttribute()
+                  ..key = a['key'] ?? ''
+                  ..value = a['value'] ?? '')
+                .toList();
+          await _isar.products.put(product);
+        }
+      }
+    });
+  } catch (err) {
+    debugPrint('⚠️ Products Supabase fetch failed, using local: $err');
+  }
+
+  // 2. Pull form fields from Supabase → seed into ShopConfig
+  try {
+    final row = await Supabase.instance.client
+        .from('tenant_settings')
+        .select('product_form_fields')
+        .eq('tenant_id', tenantId)
+        .maybeSingle();
+
+    if (row != null && row['product_form_fields'] != null) {
+      final cfg = await _getConfig();
+      cfg.productFormFields = (row['product_form_fields'] as List).map((f) {
+        return StoredFormField()
+          ..id = f['id'] ?? ''
+          ..label = f['label'] ?? ''
+          ..typeIndex = (f['typeIndex'] as num?)?.toInt() ?? 0
+          ..isHalf = f['isHalf'] ?? false
+          ..options = List<String>.from(f['options'] ?? []);
+      }).toList();
+      await _saveConfig(cfg);
+    }
+  } catch (err) {
+    debugPrint('⚠️ Form fields Supabase fetch failed, using local: $err');
+  }
+
+  // 3. Read from Isar (now populated)
+  final products = await _isar.products
+      .filter()
+      .tenantIdEqualTo(tenantId)
+      .findAll();
+
+  final cfg = await _getConfig();
+  final fields = cfg.productFormFields.isNotEmpty
+      ? cfg.productFormFields.map(_fromStored).toList()
+      : FormFields.defaults;
+
+  emit(InventoryLoaded(products, fields));
+}
+
+Future<void> _onAdd(AddProduct e, Emitter<InventoryState> emit) async {
+  e.product.tenantId = tenantId;
+  e.product.cloudId ??= _uuid.v4(); // stable ID generated once
+
+  await _isar.writeTxn(() async => await _isar.products.put(e.product));
+
+  try {
+    await Supabase.instance.client.from('tenant_products').upsert({
+      'id': e.product.cloudId,
+      'tenant_id': tenantId,
+      'uid': e.product.cloudId,
+      'name': e.product.name,
+      'category': e.product.category,
+      'price': e.product.price,
+      'stock': e.product.stock,
+      'custom_attributes': e.product.customAttributes.map((a) => {
+        'key': a.key,
+        'value': a.value,
+      }).toList(),
+    }, onConflict: 'id');
+  } catch (err) {
+    debugPrint('❌ Product insert sync failed: $err');
+  }
+
+  await _reload(emit);
+}
+Future<void> _onUpdate(UpdateProduct e, Emitter<InventoryState> emit) async {
+  e.product.tenantId = tenantId;
+  await _isar.writeTxn(() async => await _isar.products.put(e.product));
+
+  try {
+    final cloudId = e.product.cloudId ?? e.product.id.toString();
+    await Supabase.instance.client.from('tenant_products').upsert({
+      'id': cloudId,           // ✅ must include PK so Supabase finds the row
+      'uid': cloudId,
+      'tenant_id': tenantId,
+      'name': e.product.name,
+      'category': e.product.category,
+      'price': e.product.price,
+      'stock': e.product.stock,
+      'custom_attributes': e.product.customAttributes.map((a) => {
+        'key': a.key,
+        'value': a.value,
+      }).toList(),
+    }, onConflict: 'id');      // ✅ upsert on PK, no more duplicates
+  } catch (err) {
+    debugPrint('❌ Product update sync failed: $err');
+  }
+
+  await _reload(emit);
+}
+
+Future<void> _onDelete(DeleteProduct e, Emitter<InventoryState> emit) async {
+  await _isar.writeTxn(() async => await _isar.products.delete(e.productId));
+
+  try {
+    await Supabase.instance.client
+        .from('tenant_products')
+        .delete()
+        .eq('uid', e.productId.toString())
+        .eq('tenant_id', tenantId);
+  } catch (err) {
+    debugPrint('❌ Product delete sync failed: $err');
+  }
+
+  await _reload(emit);
+}
+
+  Future<void> _onUpdateCustomFields(
+      UpdateCustomFields e, Emitter<InventoryState> emit) async {
+    debugPrint('Event received with ${e.customFields.length} fields');
+    final cfg = await _getConfig();
+    cfg.productFormFields = e.customFields.map(_toStored).toList();
+    await _saveConfig(cfg);
+
+    try {
+      if (tenantId.isNotEmpty) {
+        final fieldsJson = e.customFields.map((f) => {
+          'id': f.id,
+          'label': f.label,
+          'typeIndex': f.type.index,
+          'isHalf': f.isHalf,
+          'options': f.options,
+        }).toList();
+
+        await Supabase.instance.client
+            .from('tenant_settings')
+            .update({'product_form_fields': fieldsJson})
+            .eq('tenant_id', tenantId);
+
+        debugPrint('✅ Form fields synced to Supabase for $tenantId');
+      }
+    } catch (e) {
+      debugPrint('❌ Form fields sync failed: $e');
+    }
+
+    await _reload(emit);
+  }
+
+  Future<void> _reload(Emitter<InventoryState> emit) async {
+    final products = await _isar.products
+        .filter()
+        .tenantIdEqualTo(tenantId)
+        .findAll();
+    final cfg = await _getConfig();
+    final fields = cfg.productFormFields.isNotEmpty
+        ? cfg.productFormFields.map(_fromStored).toList()
+        : FormFields.defaults;
+    emit(InventoryLoaded(products, fields));
+  }
+}
